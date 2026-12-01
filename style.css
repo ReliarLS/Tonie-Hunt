@@ -137,3 +137,5 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
 .links{font-size:13px;margin:8px 0}.links a{color:var(--accent)}
 .prot{margin:8px 0;font-size:13px}.prot ul{margin:6px 0;padding-left:18px}
 .row small{color:var(--muted)}
+
+.namepick{display:flex;gap:12px;align-items:center;flex-wrap:wrap;font-size:13px;margin:0 0 8px}.namepick span{color:var(--muted)}
