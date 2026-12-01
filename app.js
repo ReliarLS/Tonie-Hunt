@@ -49,9 +49,11 @@ const DB = {
 };
 
 /* ---------- Zustand ---------- */
-const S = {tonies: [], byId: new Map(), besitz: new Set(), tab: 'alle', group: 'none', art: '', q: '', closed: new Set(), urls: new Map(), alias: new Map()};
+function load0(k) { try { return JSON.parse(localStorage.getItem(k)) || []; } catch { return []; } }
+const S = {tonies: [], byId: new Map(), besitz: new Set(), tab: 'alle', group: 'none', art: '', q: '', closed: new Set(), urls: new Map(), alias: new Map(), deleted: new Set(load0('deleted'))};
 const settings = {accent: ACCENTS[0][0], bg: BGS[0][0]};
 const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+const saveDeleted = () => { try { localStorage.setItem('deleted', JSON.stringify([...S.deleted])); } catch { /* ohne Speicher weiterlaufen */ } };
 const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* ohne Speicher weiterlaufen */ } };
 
 function prep(t) { t.key = norm(`${t.serie} ${t.titel}`); return t; }
@@ -227,7 +229,7 @@ function openSheet(id, refresh = false) {
     `<div class="btnrow"><button class="btn" data-sheet="photo">${t.bild ? 'Bild ändern' : 'Bild hinzufügen'}</button>` +
     `<button class="btn" data-sheet="own">Notiz / Marktpreis</button>` +
     `<button class="btn" data-sheet="merge">Mit anderem verbinden …</button>` +
-    (t.quelle === 'manuell' ? `<button class="btn" data-sheet="edit">Bearbeiten</button><button class="btn danger" data-sheet="delete">Löschen</button>` : '') +
+    `<button class="btn" data-sheet="edit">Name / Angaben ändern</button><button class="btn danger" data-sheet="delete">Löschen</button>` +
     `<button class="btn solid" data-sheet="close">Schließen</button></div>`;
   $('#sheet').dataset.id = id;
   if (!refresh) { $('#sheetWrap').hidden = false; pushOverlay('sheet', () => { $('#sheetWrap').hidden = true; }); }
@@ -259,6 +261,7 @@ function openForm(t) {
   const f = $('#formEl'); f.reset();
   $('#formTitle').textContent = t ? 'Tonie bearbeiten' : 'Neuer Tonie';
   $('#serienListe').innerHTML = [...new Set(S.tonies.map(x => x.serie).filter(Boolean))].sort(de.compare).map(s => `<option value="${esc(s)}">`).join('');
+  f.status.disabled = !!(t && t.quelle !== 'manuell');
   if (t) { f.serie.value = t.serie || ''; f.titel.value = t.titel; f.status.value = t.status; f.gruppe.value = t.gruppe || 'Einzelne Tonies'; f.preis.value = t.preis ?? ''; }
   $('#form').showModal();
 }
@@ -267,18 +270,33 @@ async function submitForm(ev) {
   const f = $('#formEl');
   const titel = f.titel.value.trim(); if (!titel) return;
   const t = editing || {id: 'man:' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), quelle: 'manuell', hinweise: [], bildManuell: true};
-  Object.assign(t, {serie: f.serie.value.trim(), titel, status: f.status.value, gruppe: f.gruppe.value, preis: f.preis.value ? parseFloat(f.preis.value) : null});
+  const neuSerie = f.serie.value.trim();
+  if (editing && editing.quelle !== 'manuell' && (neuSerie !== (t.serie || '') || titel !== t.titel)) { t.nameManuell = true; logChange(t, `Name geändert: „${label(t)}“ → „${neuSerie ? neuSerie + ' - ' : ''}${titel}“`); }
+  Object.assign(t, {serie: neuSerie, titel, gruppe: f.gruppe.value, preis: f.preis.value ? parseFloat(f.preis.value) : null});
+  if (t.quelle === 'manuell') t.status = f.status.value;
   const file = f.bild.files[0]; if (file) t.bild = await shrink(file);
   prep(t); await DB.put('tonies', t);
   if (!S.byId.has(t.id)) { S.tonies.push(t); S.byId.set(t.id, t); }
   $('#form').close(); render(); toast(editing ? 'Gespeichert' : 'Tonie angelegt');
 }
 async function deleteTonie(id) {
-  const t = S.byId.get(id); if (!t || t.quelle !== 'manuell') return;
-  if (!confirm(`„${label(t)}“ wirklich löschen?`)) return;
+  const t = S.byId.get(id); if (!t) return;
+  const katalog = t.quelle !== 'manuell';
+  if (!confirm(`„${label(t)}“ wirklich löschen?` + (katalog ? '\n\nDer Eintrag kommt bei Katalog-Updates nicht wieder (Menü: „Gelöschte Einträge zurückholen“).' : ''))) return;
+  await removeEntry(id, katalog);
+  closeSheet(); render(); toast('Gelöscht');
+}
+async function removeEntry(id, tombstone) {
   await DB.del('tonies', id); await DB.del('besitz', id); S.besitz.delete(id);
   S.byId.delete(id); S.tonies = S.tonies.filter(x => x.id !== id);
-  closeSheet(); render(); toast('Gelöscht');
+  const c = S.urls.get(id); if (c) { URL.revokeObjectURL(c.url); S.urls.delete(id); }
+  if (tombstone) { S.deleted.add(id); saveDeleted(); }
+}
+async function restoreDeleted() {
+  const n = S.deleted.size;
+  if (!n) return toast('Keine gelöschten Katalog-Einträge vorhanden');
+  if (!confirm(`${n} gelöschte Katalog-Einträge zurückholen? Sie erscheinen beim nächsten Einlesen des Katalogs wieder.`)) return;
+  S.deleted.clear(); saveDeleted(); toast('Zurückgeholt – bitte den Katalog neu einlesen', 5000);
 }
 
 /* ---------- Import / Export ---------- */
@@ -297,13 +315,13 @@ async function importCatalog(data) {
   const out = [];
   for (const e of data.tonies) {
     if (!e.id || !e.titel) continue;
-    if (S.alias.has(e.id)) { uebersprungen++; continue; }       // vom Nutzer mit einem anderen Eintrag verbunden
+    if (S.alias.has(e.id) || (S.deleted.has(e.id) && e.quelle !== 'manuell')) { uebersprungen++; continue; }       // vom Nutzer mit einem anderen Eintrag verbunden
     const bild = e.bild_daten ? await dataUrlToBlob(e.bild_daten) : null;
     let t = S.byId.get(e.id);
     if (!t) {
       t = {id: e.id, serie: e.serie || '', titel: e.titel, status: e.status, gruppe: e.gruppe || '', preis: e.preis ?? null, seite: e.seite || null,
            quelle: e.quelle || 'shop', hinweise: e.hinweise || [], bild, bildManuell: !!e.bildManuell || e.quelle === 'manuell', quellen: e.quellen || [],
-           ersetzt: e.ersetzt || []};
+           ersetzt: e.ersetzt || [], nameManuell: !!e.nameManuell};
       EXTRA.forEach(k => { if (e[k]) t[k] = e[k]; });
       EIGEN.forEach(k => { if (e[k] != null && e[k] !== '') t[k] = e[k]; });
       if (!first) t.markierung = (t.hinweise.length ? 'pruefen' : 'neu');
@@ -313,6 +331,8 @@ async function importCatalog(data) {
       const hw = sauber(t, e.hinweise || []);
       const catalogWins = t.quelle !== 'manuell' || e.quelle === 'manuell';
       const nv = {serie: e.serie || '', titel: e.titel, status: e.status, gruppe: e.gruppe || t.gruppe, preis: e.preis ?? t.preis};
+      if (e.nameManuell && !t.nameManuell) { t.nameManuell = true; t.serie = e.serie || ''; t.titel = e.titel; }   // Name von anderem Gerät übernehmen
+      if (t.nameManuell) { nv.serie = t.serie; nv.titel = t.titel; }                                          // eigener Name bleibt
       // echte Änderungen (alter Wert war gesetzt) ins Protokoll; bloßes Auffüllen leerer Felder nicht
       const diffs = catalogWins ? Object.keys(FELD_NAME).filter(k => nv[k] !== t[k] && t[k] != null && t[k] !== '') : [];
       if (t.status !== e.status && t.quelle !== 'manuell') t.markierung = 'status';
@@ -332,7 +352,9 @@ async function importCatalog(data) {
     }
     prep(t); out.push(t);
   }
-  await DB.putMany('tonies', out);
+  for (const id of data.geloescht || []) { S.deleted.add(id); if (S.byId.has(id) && !out.some(o => o.id === id)) await removeEntry(id, true); }
+  saveDeleted();
+  await DB.putMany('tonies', out.filter(t => !S.deleted.has(t.id) || t.quelle === 'manuell'));
   out.forEach(t => { if (!S.byId.has(t.id)) S.tonies.push(t); S.byId.set(t.id, t); (t.ersetzt || []).forEach(i => S.alias.set(i, t.id)); });
   const verbunden = await applyAliases();
   if (data.stand) save('stand', data.stand);
@@ -369,11 +391,11 @@ async function exportLibrary() {
     tonies.push({id: t.id, serie: t.serie, titel: t.titel, status: t.status, gruppe: t.gruppe, preis: t.preis, seite: t.seite, quelle: t.quelle,
                  hinweise: t.hinweise || [], bildManuell: !!t.bildManuell,
                  ean: t.ean, launch: t.launch, alter: t.alter, laufzeit: t.laufzeit, club_seite: t.club_seite, quellen: t.quellen, ersetzt: t.ersetzt,
-                 notiz: t.notiz, marktpreis: t.marktpreis, marktpreis_quelle: t.marktpreis_quelle, marktpreis_datum: t.marktpreis_datum, bild_daten: t.bild instanceof Blob ? await blobToDataUrl(t.bild) : null});
+                 nameManuell: !!t.nameManuell, notiz: t.notiz, marktpreis: t.marktpreis, marktpreis_quelle: t.marktpreis_quelle, marktpreis_datum: t.marktpreis_datum, bild_daten: t.bild instanceof Blob ? await blobToDataUrl(t.bild) : null});
   }
   const d = new Date().toISOString().slice(0, 10);
   try {
-    await download(`tonies-bibliothek-${d}.json`, JSON.stringify({format: 'tonies-katalog', version: 1, stand: load('stand', d), tonies}));
+    await download(`tonies-bibliothek-${d}.json`, JSON.stringify({format: 'tonies-katalog', version: 1, stand: load('stand', d), geloescht: [...S.deleted], tonies}));
     toast('Bibliothek exportiert (ohne Besitz-Markierung)');
   } catch (e) { toast('Export abgebrochen: ' + (e.message || e), 6000); }
 }
@@ -400,9 +422,10 @@ async function markAllSeen() {
 
 /* ---------- Verbinden (Duplikate zusammenführen) ---------- */
 const RANG = {shop: 4, support: 3, extern: 2, manuell: 1};
-async function absorb(keepId, dropId) {
+async function absorb(keepId, dropId, nameFrom = 'keep') {
   const k = S.byId.get(keepId), d = S.byId.get(dropId);
   if (!k || !d || k === d) return;
+  if (nameFrom === 'drop') { k.serie = d.serie || ''; k.titel = d.titel; k.nameManuell = true; }
   for (const f of ['serie', 'gruppe', 'preis', 'seite', 'ean', 'launch', 'alter', 'laufzeit', 'club_seite', 'marktpreis', 'marktpreis_quelle', 'marktpreis_datum'])
     if ((k[f] == null || k[f] === '') && d[f] != null && d[f] !== '') k[f] = d[f];
   if (!(k.bild instanceof Blob) && d.bild instanceof Blob) { k.bild = d.bild; k.bildManuell = d.bildManuell; }
@@ -460,8 +483,10 @@ function findDupes() {
 }
 const M = {mode: 'dupes', id: null, q: '', pair: null};
 function pairHtml(a, b, key) {
+  const nm = 'nm' + Math.random().toString(36).slice(2, 7);
   const side = (t, cap) => `<div class="pc"><img alt="" src="${imgSrc(t)}"><b>${cap}</b><span>${esc(label(t))}</span><small>${QUELLE[t.quelle] || ''}${S.besitz.has(t.id) ? ' · im Besitz' : ''}</small></div>`;
   return `<div class="pair" data-a="${esc(a.id)}" data-b="${esc(b.id)}" data-key="${esc(key || '')}"><div class="pcols">${side(a, 'Bleibt')}${side(b, 'Geht auf in Bleibt')}</div>` +
+    (label(a) !== label(b) ? `<div class="namepick"><span>Name behalten von:</span><label><input type="radio" name="${nm}" value="keep" checked> links</label><label><input type="radio" name="${nm}" value="drop"> rechts</label></div>` : '') +
     `<div class="btnrow"><button class="btn solid" data-m="do">Verbinden</button><button class="btn" data-m="swap">Tauschen</button>` +
     (key ? `<button class="btn" data-m="no">Kein Duplikat</button>` : `<button class="btn" data-m="back">Zurück</button>`) + `</div></div>`;
 }
@@ -495,9 +520,9 @@ async function mergeClick(e) {
   if (b.dataset.m === 'back') { M.pair = null; return renderMerge(); }
   if (b.dataset.m === 'no') { const ig = load('dupIgnore', []); ig.push(pr.dataset.key); save('dupIgnore', ig); return renderMerge(); }
   if (b.dataset.m === 'do') {
-    await absorb(a.id, c.id); render(); toast('Verbunden');
+    const nf = pr.querySelector('.namepick input:checked'); await absorb(a.id, c.id, nf ? nf.value : 'keep'); render(); toast('Verbunden');
     if (!$('#sheetWrap').hidden) { const cur = $('#sheet').dataset.id; if (S.byId.has(cur)) openSheet(cur, true); else closeSheet(); }
-    if (M.mode === 'pick') { closeMerge(); } else renderMerge();
+    if (M.mode === 'pick') { M.id = a.id; M.pair = null; M.q = ''; renderMerge(); } else renderMerge();
   }
 }
 function closeMerge() { if ($('#merge').open) closeOverlay('merge'); }
@@ -540,6 +565,7 @@ function act(name) {
   else if (name === 'export') { closeSide(); exportLibrary(); }
   else if (name === 'seen') { closeSide(); markAllSeen(); }
   else if (name === 'dupes') { closeSide(); setTimeout(() => openMerge('dupes'), 30); }
+  else if (name === 'restore') { closeSide(); restoreDeleted(); }
   else if (name === 'ownexport') { closeSide(); exportOwn(); }
   else if (name === 'ownimport') { closeSide(); $('#fileOwn').click(); }
 }
